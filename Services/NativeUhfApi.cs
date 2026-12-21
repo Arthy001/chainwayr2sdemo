@@ -83,6 +83,9 @@ public static class NativeUhfApi
     private static extern int UHFGetTagData(byte[] tdata, int recvlen);
 
     [DllImport("UHFAPI.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int UHF_GetReceived_EX(ref int uLenUii, byte[] uUii);
+
+    [DllImport("UHFAPI.dll", CallingConvention = CallingConvention.Cdecl)]
     private static extern int UHFReadData(
         byte[] uAccessPwd, byte filterBank, int filterStartAddr, int filterLen, byte[] filterData,
         byte uBank, int uPtr, int uCnt, byte[] uReadDatabuf, ref int uReadDataLen);
@@ -217,46 +220,88 @@ public static class NativeUhfApi
     {
         byte[] buffer = new byte[256];
         int len = UHFGetTagData(buffer, buffer.Length);
-        if (len <= 0) return null;
-
-        string epc = string.Empty;
-        string tid = string.Empty;
-        double rssi = -60.0;
-        int ant = 1;
-
-        int index = 0;
-        while (index + 2 <= len)
+        if (len > 0)
         {
-            byte type = buffer[index++];
-            byte cellLen = buffer[index++];
-            if (index + cellLen > len) break;
+            string epc = string.Empty;
+            string tid = string.Empty;
+            double rssi = -60.0;
+            int ant = 1;
 
-            var span = buffer.AsSpan(index, cellLen);
-            index += cellLen;
-
-            switch (type)
+            int index = 0;
+            while (index + 2 <= len)
             {
-                case CellUhfEpc:
-                    epc = Convert.ToHexString(span);
-                    break;
-                case CellUhfTid:
-                    int tidBytes = Math.Min(12, span.Length);
-                    tid = Convert.ToHexString(span[..tidBytes]);
-                    break;
-                case CellUhfRssi when span.Length >= 2:
-                    int rssiRaw = ((span[0] << 8) | span[1]) - 65535;
-                    rssi = Math.Round(rssiRaw / 10.0, 1);
-                    break;
-                case CellUhfAntenna when span.Length >= 1:
-                    ant = span[0];
-                    break;
-                case CellConnectId:
-                case CellUhfPc:
-                    break;
+                byte type = buffer[index++];
+                byte cellLen = buffer[index++];
+                if (index + cellLen > len) break;
+
+                var span = buffer.AsSpan(index, cellLen);
+                index += cellLen;
+
+                switch (type)
+                {
+                    case CellUhfEpc:
+                        epc = Convert.ToHexString(span);
+                        break;
+                    case CellUhfTid:
+                        int tidBytes = Math.Min(12, span.Length);
+                        tid = Convert.ToHexString(span[..tidBytes]);
+                        break;
+                    case CellUhfRssi when span.Length >= 2:
+                        int rssiRaw = ((span[0] << 8) | span[1]) - 65535;
+                        rssi = Math.Round(rssiRaw / 10.0, 1);
+                        break;
+                    case CellUhfAntenna when span.Length >= 1:
+                        ant = span[0];
+                        break;
+                    case CellConnectId:
+                    case CellUhfPc:
+                        break;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(epc))
+                return new RawTagRead(epc, tid, rssi, ant);
+        }
+
+        // Fallback for R1 / older UHF readers using UHF_GetReceived_EX
+        int uLen = 0;
+        byte[] bufEx = new byte[256];
+        if (UHF_GetReceived_EX(ref uLen, bufEx) == 0 && uLen > 3)
+        {
+            int uiiLen = bufEx[0];
+            if (uiiLen > 2 && 1 + uiiLen <= uLen)
+            {
+                string epc = Convert.ToHexString(bufEx, 3, uiiLen - 2);
+                string tid = string.Empty;
+                double rssi = -60.0;
+                int ant = 1;
+
+                int tidLenIdx = 1 + uiiLen;
+                if (tidLenIdx < uLen)
+                {
+                    int tidLen = bufEx[tidLenIdx];
+                    int tidStart = tidLenIdx + 1;
+                    if (tidLen > 0 && tidStart + tidLen <= uLen)
+                    {
+                        tid = Convert.ToHexString(bufEx, tidStart, Math.Min(12, tidLen));
+                    }
+                    int rssiIdx = tidStart + tidLen;
+                    if (rssiIdx + 2 <= uLen)
+                    {
+                        int rssiRaw = ((bufEx[rssiIdx] << 8) | bufEx[rssiIdx + 1]) - 65535;
+                        rssi = Math.Round(rssiRaw / 10.0, 1);
+                    }
+                    int antIdx = rssiIdx + 2;
+                    if (antIdx < uLen)
+                    {
+                        ant = bufEx[antIdx];
+                    }
+                }
+                return new RawTagRead(epc, tid, rssi, ant);
             }
         }
 
-        return string.IsNullOrEmpty(epc) ? null : new RawTagRead(epc, tid, rssi, ant);
+        return null;
     }
 
     // Read / Write / Block / Lock / Kill
